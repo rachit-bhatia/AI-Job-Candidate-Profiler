@@ -1,10 +1,16 @@
 from sklearn.metrics.pairwise import cosine_similarity
-from backend.src.data import SkillNode, SkillMatchResult, EntailmentResult, OverallAssessment, STRONG_MATCH, MODERATE_MATCH, WEAK_MATCH
+from data import SkillNode, SkillMatchResult, EntailmentResult, OverallAssessment, STRONG_MATCH, MODERATE_MATCH, WEAK_MATCH
 from typing import Any, List
 import os
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from gemini_retry import (
+    GeminiProcessingStatus,
+    GeminiRateLimitError,
+    GeminiServiceUnavailableError,
+    generate_content_with_retry,
+)
  
 MODEL = "gemini-3.5-flash"
 
@@ -19,15 +25,31 @@ ENTAILMENT_CONTRADICTION = "contradiction"
 load_dotenv()
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
-def match_candiate_skills(jd_requirements: list[SkillNode], candidate_skills: list[dict[str, Any]]):
+async def match_candiate_skills(
+    jd_requirements: list[SkillNode],
+    candidate_skills: list[dict[str, Any]],
+    processing_status: GeminiProcessingStatus | None = None,
+) -> list[SkillMatchResult]:
     results = []
+
+    if processing_status and processing_status.partial_result:
+        return results
 
     for requirement in jd_requirements: 
         for skill in candidate_skills:
             similarity_score = cosine_similarity(skill["embedding"].reshape(1, -1), requirement.embedding.reshape(1, -1))[0][0]
 
+            print("\nSimilarity score between", skill["member_labels"], "and", requirement.canonical_label, ":", similarity_score)
+            
             if similarity_score >= SKILL_MATCH_THRESHOLD:
-                entailment = check_entailment(skill["member_labels"], requirement.canonical_label)
+                try:
+                    entailment = await check_entailment(
+                        skill["member_labels"],
+                        requirement.canonical_label,
+                        processing_status,
+                    )
+                except (GeminiRateLimitError, GeminiServiceUnavailableError):
+                    return results
 
                 if entailment.label == ENTAILMENT_PASS:
                     final_status = VERIFIED_STATUS
@@ -40,6 +62,9 @@ def match_candiate_skills(jd_requirements: list[SkillNode], candidate_skills: li
                     requirement=requirement.canonical_label,
                     final_status=final_status
                 ))
+
+    print("\nSkill match results:", results)
+
     return results
 
 
@@ -78,18 +103,18 @@ ENTAILMENT_TOOL = types.Tool(
     ]
 )
  
-ENTAILMENT_SYSTEM_PROMPT = """You are verifying whether a candidate's \
+ENTAILMENT_SYSTEM_PROMPT = f"""You are verifying whether a candidate's \
 demonstrated skills genuinely meet a job requirement.
  
 You will be given:
 - PREMISES: all the ways the candidate showed evidence of a skill
 - HYPOTHESIS: a specific job requirement
  
-Be strict. Evaluate all the premises together. Only label f'{ENTAILMENT_PASS}' if \
+Be strict. Evaluate all the premises together. Only label {ENTAILMENT_PASS} if \
 a reasonable person would agree the premises collectively prove the \
 hypothesis is clearly true. Similar-sounding technologies are NOT the same \
-f'{ENTAILMENT_NEUTRAL}' rather than f'{ENTAILMENT_PASS}'.
-f'{ENTAILMENT_CONTRADICTION}' rather than f'{ENTAILMENT_PASS}'."""
+{ENTAILMENT_NEUTRAL} rather than {ENTAILMENT_PASS}.
+{ENTAILMENT_CONTRADICTION} rather than {ENTAILMENT_PASS}."""
  
 ENTAILMENT_TOOL_CONFIG = types.ToolConfig(
     function_calling_config=types.FunctionCallingConfig(
@@ -99,7 +124,11 @@ ENTAILMENT_TOOL_CONFIG = types.ToolConfig(
 )
  
  
-def check_entailment(premises: List[str], hypothesis: str) -> EntailmentResult:
+async def check_entailment(
+    premises: List[str],
+    hypothesis: str,
+    processing_status: GeminiProcessingStatus | None = None,
+) -> EntailmentResult:
     """
     Run an entailment check against multiple evidence sentences at once.
     Uses Google's genai SDK to call Gemini with function calling.
@@ -108,15 +137,18 @@ def check_entailment(premises: List[str], hypothesis: str) -> EntailmentResult:
     premises_text = "\n".join([f"- {p}" for p in premises])
     prompt = f"PREMISES:\n{premises_text}\n\nHYPOTHESIS: {hypothesis}"
     
-    response = client.models.generate_content(
-        model=MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=ENTAILMENT_SYSTEM_PROMPT,
-            tools=[ENTAILMENT_TOOL],
-            tool_config=ENTAILMENT_TOOL_CONFIG,
-            max_output_tokens=300,
+    response = await generate_content_with_retry(
+        lambda: client.aio.models.generate_content(
+            model=MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=ENTAILMENT_SYSTEM_PROMPT,
+                tools=[ENTAILMENT_TOOL],
+                tool_config=ENTAILMENT_TOOL_CONFIG,
+                max_output_tokens=300,
+            ),
         ),
+        processing_status,
     )
     
     # Parse the response — look for a function_call in the first candidate's content
@@ -137,7 +169,10 @@ def check_entailment(premises: List[str], hypothesis: str) -> EntailmentResult:
         justification="No entailment response parsed."
     )
  
-def print_report(results: List[SkillMatchResult]) -> OverallAssessment:
+def print_report(
+    results: List[SkillMatchResult],
+    processing_status: GeminiProcessingStatus | None = None,
+) -> OverallAssessment:
     """
     Pretty-print the final report for a recruiter.
     
@@ -149,16 +184,20 @@ def print_report(results: List[SkillMatchResult]) -> OverallAssessment:
     print("\n" + "="*70)
     print("CANDIDATE SCREENING REPORT")
     print("="*70 + "\n")
-    
+
     verified_count = sum(1 for r in results if r.final_status == VERIFIED_STATUS)
     weak_count = sum(1 for r in results if r.final_status == WEAK_STATUS)
     missing_count = sum(1 for r in results if r.final_status == MISSING_STATUS)
     
     print(f"Summary: {verified_count} verified | {weak_count} weak | {missing_count} missing\n")
+    if processing_status and processing_status.partial_result:
+        print(f"Partial result: {processing_status.reason}\n")
 
     overall_assessment = ""
     
-    if verified_count >= (0.8 * len(results)):
+    if not results:
+        overall_assessment = WEAK_MATCH
+    elif verified_count >= (0.8 * len(results)):
         overall_assessment = STRONG_MATCH
     elif verified_count + weak_count >= (0.8 * len(results)):
         overall_assessment = MODERATE_MATCH
@@ -169,5 +208,7 @@ def print_report(results: List[SkillMatchResult]) -> OverallAssessment:
         status=overall_assessment,
         verified_req_count=verified_count,
         weak_req_count=weak_count,
-        missing_req_count=missing_count
+        missing_req_count=missing_count,
+        partial_result=bool(processing_status and processing_status.partial_result),
+        partial_result_reason=(processing_status.reason if processing_status else ""),
     )

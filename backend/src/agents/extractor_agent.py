@@ -1,3 +1,4 @@
+import asyncio
 import os
 import uuid
 from typing import List, Optional
@@ -7,6 +8,12 @@ import networkx as nx
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from gemini_retry import (
+    GeminiProcessingStatus,
+    GeminiRateLimitError,
+    GeminiServiceUnavailableError,
+    generate_content_with_retry,
+)
 from text_processing import chunk_text
 from data import SourceDocument, ExtractedClaim, SkillNode
 from sentence_transformers import SentenceTransformer
@@ -100,16 +107,25 @@ FORCED_TOOL_CONFIG = types.ToolConfig(
     )
 )
 
-def extract_claims_from_chunk(chunk: str, source_id: str) -> List[ExtractedClaim]:
-    response = client.models.generate_content(
-        model=MODEL,
-        contents=f"Source: {source_id}\n\nText:\n{chunk}",
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            tools=[EXTRACTION_TOOL],
-            tool_config=FORCED_TOOL_CONFIG,
-            max_output_tokens=1500,
+async def extract_claims_from_chunk(
+    chunk: str,
+    source_id: str,
+    processing_status: GeminiProcessingStatus | None = None,
+) -> List[ExtractedClaim]:
+    print("\n##### Extracting claims #####")
+    
+    response = await generate_content_with_retry(
+        lambda: client.aio.models.generate_content(
+            model=MODEL,
+            contents=f"Source: {source_id}\n\nText:\n{chunk}",
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                tools=[EXTRACTION_TOOL],
+                tool_config=FORCED_TOOL_CONFIG,
+                max_output_tokens=1500,
+            ),
         ),
+        processing_status,
     )
 
     #finding the function_call part and pulling its structured args directly
@@ -137,18 +153,38 @@ def extract_claims_from_chunk(chunk: str, source_id: str) -> List[ExtractedClaim
     return []
 
 
-def extract_claims_from_document(doc: SourceDocument) -> List[ExtractedClaim]:
+async def extract_claims_from_document(
+    doc: SourceDocument,
+    processing_status: GeminiProcessingStatus | None = None,
+) -> List[ExtractedClaim]:
     all_claims: List[ExtractedClaim] = []
     for chunk in chunk_text(doc.text):
-        all_claims.extend(extract_claims_from_chunk(chunk, doc.source_id))
+        try:
+            all_claims.extend(
+                await extract_claims_from_chunk(
+                    chunk, doc.source_id, processing_status
+                )
+            )
+        except (GeminiRateLimitError, GeminiServiceUnavailableError):
+            break
     return all_claims
 
 
-def extract_all_claims(documents: List[SourceDocument]) -> List[ExtractedClaim]:
+async def extract_all_claims(
+    documents: List[SourceDocument],
+    processing_status: GeminiProcessingStatus | None = None,
+) -> List[ExtractedClaim]:
     """Entry point: run extraction across every source document for one candidate."""
+    if processing_status and processing_status.partial_result:
+        return []
+
     all_claims: List[ExtractedClaim] = []
     for doc in documents:
-        all_claims.extend(extract_claims_from_document(doc))
+        all_claims.extend(
+            await extract_claims_from_document(doc, processing_status)
+        )
+        if processing_status and processing_status.partial_result:
+            break
     return all_claims
 
 
@@ -199,14 +235,19 @@ class Canonicalizer:
 # Claim --EVIDENCED_BY--> SourceDocument
 # Claim --DEMONSTRATES--> Skill
  
-def build_evidence_graph(documents: List[SourceDocument]) -> nx.DiGraph:
+async def build_evidence_graph(
+    documents: List[SourceDocument],
+    processing_status: GeminiProcessingStatus | None = None,
+) -> nx.DiGraph:
     graph = nx.DiGraph()
     canonicalizer = Canonicalizer()
  
     for doc in documents:
         graph.add_node(doc.source_id, type="SourceDocument", source_type=doc.source_type)
+
+    print("\nNumber of documents:", len(documents))
  
-    all_claims = extract_all_claims(documents)
+    all_claims = await extract_all_claims(documents, processing_status)
  
     # pass 1: canonicalize every claim first, so every Skill node exists with its real attributes before any edge tries to reference it.
     claim_skill_pairs = [(claim, canonicalizer.canonicalize(claim)) for claim in all_claims]
@@ -260,7 +301,7 @@ if __name__ == "__main__":
         ),
     ]
  
-    graph = build_evidence_graph(sample_docs)
+    graph = asyncio.run(build_evidence_graph(sample_docs))
  
     print("=== Skill nodes (after canonicalization) ===")
     for node_id, data in graph.nodes(data=True):

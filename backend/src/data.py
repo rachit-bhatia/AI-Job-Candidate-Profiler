@@ -40,3 +40,5 @@ class OverallAssessment:
     verified_req_count: int
     weak_req_count: int
     missing_req_count: int
+    partial_result: bool = False
+    partial_result_reason: str = ""
