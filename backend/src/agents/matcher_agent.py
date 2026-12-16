@@ -1,4 +1,4 @@
-from sklearn.metrics.pairwise import cosine_similarity
+import numpy as np
 from data import SkillNode, SkillMatchResult, EntailmentResult, OverallAssessment, STRONG_MATCH, MODERATE_MATCH, WEAK_MATCH
 from typing import Any, List
 import os
@@ -12,9 +12,10 @@ from gemini_retry import (
     generate_content_with_retry,
 )
  
-MODEL = "gemini-3.5-flash"
+MODEL = "gemini-3.1-flash-lite"
 
-SKILL_MATCH_THRESHOLD = 0.80
+SKILL_MATCH_THRESHOLD = 0.40
+MAX_CANDIDATES_PER_REQUIREMENT = 3
 VERIFIED_STATUS = "verified"
 WEAK_STATUS = "weak"
 MISSING_STATUS = "missing"
@@ -35,35 +36,74 @@ async def match_candiate_skills(
     if processing_status and processing_status.partial_result:
         return results
 
-    for requirement in jd_requirements: 
-        for skill in candidate_skills:
-            similarity_score = cosine_similarity(skill["embedding"].reshape(1, -1), requirement.embedding.reshape(1, -1))[0][0]
+    if not jd_requirements or not candidate_skills:
+        return results
 
-            print("\nSimilarity score between", skill["member_labels"], "and", requirement.canonical_label, ":", similarity_score)
-            
-            if similarity_score >= SKILL_MATCH_THRESHOLD:
-                try:
-                    entailment = await check_entailment(
-                        skill["member_labels"],
-                        requirement.canonical_label,
-                        processing_status,
-                    )
-                except (GeminiRateLimitError, GeminiServiceUnavailableError):
-                    return results
+    candidate_matrix = np.asarray([
+        skill["embedding"] for skill in candidate_skills
+    ])
+    requirement_matrix = np.asarray([
+        requirement.embedding for requirement in jd_requirements
+    ])
+    
+    # Each candidate matrix row keeps the same position as its source
+    # dictionary in candidate_skills. Matrix column i therefore maps back to
+    # candidate_skills[i].
+    print("Requirement matrix shape:", requirement_matrix.shape)
+    print("Candidate matrix shape:", candidate_matrix.shape)
+    similarity_matrix = requirement_matrix @ candidate_matrix.T  #dot product = cosine similarity if embeddings are normalized
 
-                if entailment.label == ENTAILMENT_PASS:
-                    final_status = VERIFIED_STATUS
-                elif entailment.label == ENTAILMENT_NEUTRAL:
-                    final_status = WEAK_STATUS
-                else:
-                    final_status = MISSING_STATUS
+    for requirement_index, requirement in enumerate(jd_requirements):
+        # This row contains scores for every candidate skill for the current
+        # requirement. The returned indices are candidate column positions,
+        # not positions in a separate requirement-specific list.
+        candidate_indices = np.argsort(
+            similarity_matrix[requirement_index]
+        )[-MAX_CANDIDATES_PER_REQUIREMENT:][::-1]
 
-                results.append(SkillMatchResult(
-                    requirement=requirement.canonical_label,
-                    final_status=final_status
-                ))
+        # Keep only the best candidates whose similarity clears the minimum
+        # threshold before sending their evidence to the entailment model.
+        candidate_indices = [
+            index for index in candidate_indices
+            if similarity_matrix[requirement_index, index] >= SKILL_MATCH_THRESHOLD
+        ]
 
-    print("\nSkill match results:", results)
+        # Use each selected index to retrieve the original candidate skill
+        # dictionary, then collect every phrasing merged into that skill node.
+        premises = [
+            label
+            for index in candidate_indices
+            for label in candidate_skills[index]["member_labels"]
+        ]
+
+        if not premises:
+            results.append(SkillMatchResult(
+                requirement=requirement.canonical_label,
+                final_status=MISSING_STATUS,
+            ))
+            continue
+
+        try:
+            entailment = await check_entailment(
+                premises,
+                requirement.canonical_label,
+                processing_status,
+            )
+        except (GeminiRateLimitError, GeminiServiceUnavailableError):
+            return results
+
+        if entailment.label == ENTAILMENT_PASS:
+            final_status = VERIFIED_STATUS
+        elif entailment.label == ENTAILMENT_NEUTRAL:
+            final_status = WEAK_STATUS
+        else:
+            final_status = MISSING_STATUS
+
+        results.append(SkillMatchResult(
+            requirement=requirement.canonical_label,
+            final_status=final_status,
+        ))
+        print("\nProcessed requirement:", requirement.canonical_label)
 
     return results
 
@@ -136,6 +176,12 @@ async def check_entailment(
     """
     premises_text = "\n".join([f"- {p}" for p in premises])
     prompt = f"PREMISES:\n{premises_text}\n\nHYPOTHESIS: {hypothesis}"
+
+    print("Entailment check for hypothesis:", hypothesis)
+    print("Premises:")
+    for p in premises:
+        print("-", p)
+    print("\n---\n")
     
     response = await generate_content_with_retry(
         lambda: client.aio.models.generate_content(
