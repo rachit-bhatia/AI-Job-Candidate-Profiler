@@ -9,12 +9,10 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from gemini_retry import (
+    GeminiProcessingAbortedError,
     GeminiProcessingStatus,
-    GeminiRateLimitError,
-    GeminiServiceUnavailableError,
     generate_content_with_retry,
 )
-from text_processing import chunk_text
 from data import SourceDocument, ExtractedClaim, SkillNode
 from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -22,9 +20,10 @@ from sklearn.metrics.pairwise import cosine_similarity
 load_dotenv()
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
-MODEL = "gemini-3.5-flash-lite"
+MODEL = "gemini-3.1-flash-lite"
 SKILL_MERGE_THRESHOLD = 0.80
 embedder_model = SentenceTransformer("all-MiniLM-L6-v2")
+claim_num = 1
 
 EXTRACTION_FUNCTION_DECLARATION = {
             "name": "record_extracted_claims",
@@ -112,7 +111,8 @@ async def extract_claims_from_chunk(
     source_id: str,
     processing_status: GeminiProcessingStatus | None = None,
 ) -> List[ExtractedClaim]:
-    print("\n##### Extracting claims #####")
+    global claim_num
+    print(f"\n{claim_num}. Extracting claim from: {source_id}")
     
     response = await generate_content_with_retry(
         lambda: client.aio.models.generate_content(
@@ -149,6 +149,7 @@ async def extract_claims_from_chunk(
                         confidence=claim["confidence"],
                     )
                 )
+            claim_num += 1
             return extracted_claims
     return []
 
@@ -157,17 +158,9 @@ async def extract_claims_from_document(
     doc: SourceDocument,
     processing_status: GeminiProcessingStatus | None = None,
 ) -> List[ExtractedClaim]:
-    all_claims: List[ExtractedClaim] = []
-    for chunk in chunk_text(doc.text):
-        try:
-            all_claims.extend(
-                await extract_claims_from_chunk(
-                    chunk, doc.source_id, processing_status
-                )
-            )
-        except (GeminiRateLimitError, GeminiServiceUnavailableError):
-            break
-    return all_claims
+    return await extract_claims_from_chunk(
+        doc.text, doc.source_id, processing_status
+    )
 
 
 async def extract_all_claims(
@@ -178,14 +171,41 @@ async def extract_all_claims(
     if processing_status and processing_status.partial_result:
         return []
 
-    all_claims: List[ExtractedClaim] = []
-    for doc in documents:
-        all_claims.extend(
-            await extract_claims_from_document(doc, processing_status)
+    tasks = [
+        asyncio.create_task(
+            extract_claims_from_document(doc, processing_status)
         )
-        if processing_status and processing_status.partial_result:
+        for doc in documents
+    ]
+    done, pending = await asyncio.wait(
+        tasks,
+        return_when=asyncio.FIRST_EXCEPTION,
+    )
+
+    failure = None
+    for task in done:
+        if task.cancelled():
+            continue
+        task_failure = task.exception()
+        if (
+            task_failure is not None
+            and not isinstance(task_failure, GeminiProcessingAbortedError)
+        ):
+            failure = task_failure
             break
-    return all_claims
+
+    if failure is None:
+        failure = processing_status.exception if processing_status else None
+
+    if failure:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise failure
+
+    claim_groups = [task.result() for task in tasks]
+    return [claim for claims in claim_groups for claim in claims]
 
 
 #### Canonicalization Functions - merge near-duplicate skill mentions into one Skill node using embedding similarity.
@@ -230,6 +250,34 @@ class Canonicalizer:
         self.skill_nodes.append(new_node)
         return new_node.skill_id
 
+    def canonicalize_claims(self, claims: List[ExtractedClaim]) -> List[str]:
+        if not claims:
+            return []
+
+        embeddings = embedder_model.encode(
+            [claim.skill for claim in claims],
+            normalize_embeddings=True,
+        )
+
+        skill_ids = []
+        for claim, embedding in zip(claims, embeddings):
+            match = self._find_matching_node(embedding)
+            if match:
+                match.member_labels.append(claim.skill)
+                skill_ids.append(match.skill_id)
+                continue
+
+            new_node = SkillNode(
+                skill_id=f"skill_{uuid.uuid4().hex[:8]}",
+                canonical_label=claim.skill,
+                embedding=embedding,
+                member_labels=[claim.skill],
+            )
+            self.skill_nodes.append(new_node)
+            skill_ids.append(new_node.skill_id)
+
+        return skill_ids
+
 
 # Evidence graph construction — wires extracted skills & canonicalization output into an in-memory NetworkX graph for this one candidate.
 # Claim --EVIDENCED_BY--> SourceDocument
@@ -250,7 +298,8 @@ async def build_evidence_graph(
     all_claims = await extract_all_claims(documents, processing_status)
  
     # pass 1: canonicalize every claim first, so every Skill node exists with its real attributes before any edge tries to reference it.
-    claim_skill_pairs = [(claim, canonicalizer.canonicalize(claim)) for claim in all_claims]
+    skill_ids = canonicalizer.canonicalize_claims(all_claims)
+    claim_skill_pairs = list(zip(all_claims, skill_ids))
  
     for node in canonicalizer.skill_nodes:
         graph.add_node(

@@ -7,8 +7,10 @@ from google.genai import errors
 
 
 T = TypeVar("T")
-MAX_503_RETRIES = 5
-INITIAL_503_DELAY_SECONDS = 2.0
+MAX_CONCURRENT_GEMINI_REQUESTS = 2
+MAX_429_RETRIES = 2
+MAX_ACCEPTABLE_429_DELAY_SECONDS = 60.0
+_gemini_semaphore = asyncio.Semaphore(MAX_CONCURRENT_GEMINI_REQUESTS)
 
 
 class GeminiRateLimitError(Exception):
@@ -16,17 +18,28 @@ class GeminiRateLimitError(Exception):
 
 
 class GeminiServiceUnavailableError(Exception):
-    """Raised when Gemini remains unavailable after all retries."""
+    """Raised when Gemini is unavailable and retries are disabled."""
+
+
+class GeminiProcessingAbortedError(Exception):
+    """Raised when another Gemini task has already failed."""
 
 
 @dataclass
 class GeminiProcessingStatus:
     partial_result: bool = False
     reason: str = ""
+    exception: Exception | None = None
 
-    def mark_partial(self, reason: str) -> None:
+    def mark_partial(
+        self,
+        reason: str,
+        exception: Exception | None = None,
+    ) -> None:
         self.partial_result = True
         self.reason = reason
+        if exception is not None:
+            self.exception = exception
 
 
 def _retry_delay_seconds(error: errors.ClientError) -> float | None:
@@ -55,36 +68,58 @@ async def generate_content_with_retry(
     generate: Callable[[], Awaitable[T]],
     processing_status: GeminiProcessingStatus | None = None,
 ) -> T:
-    """Call Gemini, retrying rate limits with metadata and transient 503s."""
-    service_retries = 0
+    """Retry rate-limited requests using provider guidance; fail fast on 503s."""
+    rate_limit_retries = 0
 
     while True:
         try:
-            return await generate()
+            async with _gemini_semaphore:
+                if processing_status and processing_status.partial_result:
+                    raise GeminiProcessingAbortedError(
+                        processing_status.reason
+                    ) from processing_status.exception
+                return await generate()
         except errors.ClientError as error:
             if error.code != 429:
                 raise
 
             delay = _retry_delay_seconds(error)
             if delay is None:
-                message = (
-                    "Gemini rate limit exceeded without a retry delay. "
-                    "No more requests will be sent."
-                )
+                message = "Gemini rate limit returned no retry delay."
+                failure = GeminiRateLimitError(message)
                 if processing_status:
-                    processing_status.mark_partial(message)
-                raise GeminiRateLimitError(message) from error
+                    processing_status.mark_partial(message, failure)
+                raise failure from error
 
+            if delay > MAX_ACCEPTABLE_429_DELAY_SECONDS:
+                message = (
+                    "Gemini rate limit retry delay is too long: "
+                    f"{delay:.1f} seconds. Aborting this request."
+                )
+                failure = GeminiRateLimitError(message)
+                if processing_status:
+                    processing_status.mark_partial(message, failure)
+                raise failure from error
+
+            if rate_limit_retries >= MAX_429_RETRIES:
+                message = "Gemini rate limit persisted; no further retries."
+                failure = GeminiRateLimitError(message)
+                if processing_status:
+                    processing_status.mark_partial(message, failure)
+                raise failure from error
+
+            rate_limit_retries += 1
+            print(
+                f"Gemini rate limited; backing off and retrying in {delay:.1f} seconds "
+                f"(retry {rate_limit_retries}/{MAX_429_RETRIES})."
+            )
             await asyncio.sleep(delay)
         except errors.ServerError as error:
             if error.code != 503:
                 raise
-            if service_retries >= MAX_503_RETRIES:
-                message = "Gemini remained unavailable after 5 retries."
-                if processing_status:
-                    processing_status.mark_partial(message)
-                raise GeminiServiceUnavailableError(message) from error
 
-            delay = INITIAL_503_DELAY_SECONDS * (2**service_retries)
-            service_retries += 1
-            await asyncio.sleep(delay)
+            message = "Gemini service unavailable; failing fast without retrying."
+            failure = GeminiServiceUnavailableError(message)
+            if processing_status:
+                processing_status.mark_partial(message, failure)
+            raise failure from error

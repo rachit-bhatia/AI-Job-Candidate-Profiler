@@ -13,7 +13,6 @@ async def extract_skills_from_jd(
 
     # canonicalize all extracted claims to unify skill representations of the job description
     canonicalizer = Canonicalizer()
-    for claim in jd_claims:
-        canonicalizer.canonicalize(claim)
+    canonicalizer.canonicalize_claims(jd_claims)
 
     return canonicalizer.skill_nodes
