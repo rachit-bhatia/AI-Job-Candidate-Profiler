@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import api, { getErrorMessage } from '../api'
 import StepLayout from '../components/StepLayout'
 
 function GithubStep({ onContinue }) {
@@ -20,11 +21,9 @@ function GithubStep({ onContinue }) {
     setContents(null)
 
     try {
-      const response = await fetch(
-        `/candidate-matcher/github-contents?github_url=${encodeURIComponent(githubUrl.trim())}`,
-      )
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.detail || 'Could not fetch GitHub contents')
+      const { data } = await api.get('/github-contents', {
+        params: { github_url: githubUrl.trim() },
+      })
 
       const fileCount = Object.values(data.contents).reduce(
         (total, files) => total + Object.keys(files).length,
@@ -35,7 +34,7 @@ function GithubStep({ onContinue }) {
       }
       setContents(data.contents)
     } catch (fetchError) {
-      setError(fetchError instanceof TypeError ? 'Could not reach the server' : fetchError.message)
+      setError(getErrorMessage(fetchError, 'Could not fetch GitHub contents'))
     } finally {
       setLoading(false)
     }
@@ -63,7 +62,7 @@ function GithubStep({ onContinue }) {
         {contents ? (
           <>
             <p className="success-message">
-              Found {Object.keys(contents).length} repositories.
+              Found {Object.keys(contents).length} repositories
             </p>
             <button type="button" className="button primary" onClick={() => onContinue(contents)}>
               Continue
@@ -71,6 +70,7 @@ function GithubStep({ onContinue }) {
           </>
         ) : (
           <button type="submit" className="button primary" disabled={loading || !githubUrl.trim()}>
+            {loading && <span className="spinner" aria-hidden="true" />}
             {loading ? 'Fetching repositories...' : 'Fetch repositories'}
           </button>
         )}
