@@ -1,6 +1,10 @@
 import asyncio
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from pathlib import Path
+from tempfile import gettempdir
+
+from fastapi import APIRouter, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from text_extraction import get_contents
 from processors.process_candidate_docs import create_candidate_graph
@@ -13,6 +17,13 @@ from gemini_retry import (
 )
 
 app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 api_router = APIRouter(prefix="/candidate-matcher")
 
 
@@ -30,6 +41,19 @@ class MatchRequest(BaseModel):
     candidate_repos: dict[str, dict[str, str]]
     cv_filepath: str
     jd_text: str
+
+
+@api_router.post("/upload-cv")
+async def upload_cv(file: UploadFile = File(...)):
+    if file.content_type != "application/pdf":
+        raise HTTPException(status_code=400, detail="Please upload a PDF CV")
+
+    upload_dir = Path(gettempdir()) / "candidate-profiler"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    cv_path = upload_dir / f"{Path(file.filename or 'candidate').stem}.pdf"
+    cv_path.write_bytes(await file.read())
+
+    return {"cv_filepath": str(cv_path), "filename": file.filename}
 
 @api_router.get("/github-contents")
 async def get_github_contents(github_url: str):
