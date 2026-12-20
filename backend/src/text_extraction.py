@@ -120,6 +120,3 @@ async def parse_pdf(filepath):
             pdf_content += text + "\n\n"
 
     return pdf_content
-
-# print(get_contents("https://github.com/rachit-bhatia"))
-# print(parse_pdf('/Users/rachit/Documents/Resumé/Machine Learning/CV 1/PandAI-AI_Engineer/RachitBhatia_CV.pdf'))

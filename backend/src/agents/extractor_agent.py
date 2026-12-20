@@ -23,7 +23,6 @@ client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 MODEL = "gemini-3.1-flash-lite"
 SKILL_MERGE_THRESHOLD = 0.80
 embedder_model = SentenceTransformer("all-MiniLM-L6-v2")
-claim_num = 1
 
 EXTRACTION_FUNCTION_DECLARATION = {
             "name": "record_extracted_claims",
@@ -111,8 +110,7 @@ async def extract_claims_from_chunk(
     source_id: str,
     processing_status: GeminiProcessingStatus | None = None,
 ) -> List[ExtractedClaim]:
-    global claim_num
-    print(f"\n{claim_num}. Extracting claim from: {source_id}")
+    print(f"\nExtracting claim from: {source_id}")
     
     response = await generate_content_with_retry(
         lambda: client.aio.models.generate_content(
@@ -149,7 +147,6 @@ async def extract_claims_from_chunk(
                         confidence=claim["confidence"],
                     )
                 )
-            claim_num += 1
             return extracted_claims
     return []
 

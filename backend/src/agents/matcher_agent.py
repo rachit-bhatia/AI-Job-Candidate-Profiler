@@ -49,8 +49,6 @@ async def match_candiate_skills(
     # Each candidate matrix row keeps the same position as its source
     # dictionary in candidate_skills. Matrix column i therefore maps back to
     # candidate_skills[i].
-    print("Requirement matrix shape:", requirement_matrix.shape)
-    print("Candidate matrix shape:", candidate_matrix.shape)
     similarity_matrix = requirement_matrix @ candidate_matrix.T  #dot product = cosine similarity if embeddings are normalized
 
     for requirement_index, requirement in enumerate(jd_requirements):
