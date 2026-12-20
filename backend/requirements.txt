@@ -1,0 +1,12 @@
+unstructured[pdf]
+sentence-transformers
+langchain-text-splitters
+dataclasses
+dotenv
+google-genai
+networkx
+sentence-transformers
+scikit-learn
+fastapi
+python-multipart
+uvicorn
