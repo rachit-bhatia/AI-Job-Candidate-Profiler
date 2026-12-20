@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import api, { getErrorMessage } from '../api'
+import ResultModal from '../components/ResultModal'
 import StepLayout from '../components/StepLayout'
 
 function MatchStep({ githubContents, cvFilepath }) {
@@ -22,10 +23,17 @@ function MatchStep({ githubContents, cvFilepath }) {
       })
       setResult(data.result)
     } catch (matchError) {
-      setError(getErrorMessage(matchError, 'Matching failed'))
+      setError(
+        getErrorMessage(matchError, 'Something went wrong while matching the candidate. Please try again.'),
+      )
     } finally {
       setLoading(false)
     }
+  }
+
+  function handleCloseModal() {
+    setResult(null)
+    setError('')
   }
 
   return (
@@ -42,14 +50,15 @@ function MatchStep({ githubContents, cvFilepath }) {
           required
         />
 
-        {error && <p className="error-message">{error}</p>}
-        {result && <p className="success-message">Match status: {result.status}</p>}
-
         <button type="submit" className="button primary" disabled={loading || !jobDescription.trim()}>
           {loading && <span className="spinner" aria-hidden="true" />}
           {loading ? 'Matching...' : 'Match candidate profile'}
         </button>
       </form>
+
+      {(result || error) && (
+        <ResultModal result={result} error={error} onClose={handleCloseModal} />
+      )}
     </StepLayout>
   )
 }
