@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import StepIndicator from './components/StepIndicator'
-import StepLayout from './components/StepLayout'
 import GithubStep from './pages/GithubStep'
 import CvUploadStep from './pages/CvUploadStep'
+import MatchStep from './pages/MatchStep'
 import './App.css'
 
 function App() {
@@ -30,12 +30,7 @@ function App() {
       {currentStep === 1 && <GithubStep onContinue={handleGithubContinue} />}
       {currentStep === 2 && <CvUploadStep onContinue={handleCvContinue} />}
       {currentStep === 3 && (
-        <StepLayout title="Match against a job description">
-          <p>
-            Ready to match {Object.keys(githubContents).length} repositories and{' '}
-            {cvFilepath.split('/').pop()}.
-          </p>
-        </StepLayout>
+        <MatchStep githubContents={githubContents} cvFilepath={cvFilepath} />
       )}
     </main>
   )

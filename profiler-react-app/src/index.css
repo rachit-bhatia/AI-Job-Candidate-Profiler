@@ -24,7 +24,8 @@ body {
 }
 
 button,
-input {
+input,
+textarea {
   font: inherit;
 }
 
@@ -46,6 +47,12 @@ label {
 .text-input:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.text-area {
+  min-height: 320px;
+  resize: vertical;
+  line-height: 1.5;
 }
 
 .button {
